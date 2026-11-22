@@ -271,6 +271,42 @@ class Market:
                 cur = db.execute('UPDATE market_settings SET threshold=? WHERE guild_id=? AND job=?',(상승률 or None,interaction.guild_id,직업))
             await interaction.response.send_message(('✅ 고점 기준을 변경했습니다. 0은 기준 해제입니다.' if cur.rowcount else '먼저 /시세설정으로 직업 채널을 지정해 주세요.'),ephemeral=True)
 
+    @staticmethod
+    def is_old_price(message, bot_id, job):
+        if message.author.id != bot_id or message.webhook_id or message.pinned:
+            return False
+        if getattr(message, 'interaction_metadata', None) is not None:
+            return False
+        title = f'📈 {job} 변동상점'
+        if any(e.title == title or (e.title or '').startswith(title + ' (')
+               for e in message.embeds):
+            return True
+        if message.content == f'📈 {job} 변동상점 시세가 갱신되었습니다!':
+            return True
+        prefix, suffix = f'🔔 {job} 변동상점 갱신까지 약 ', '분 남았습니다!'
+        return (message.content.startswith(prefix) and message.content.endswith(suffix)
+                and message.content[len(prefix):-len(suffix)].isdigit())
+
+    async def remove_old_prices(self, channel, job, first_new):
+        # 새 글을 모두 전송한 뒤에만 실행. 재시작 전 쌓인 글도 같은 기준으로 정리합니다.
+        if self.bot.user is None:
+            return
+        try:
+            async for message in channel.history(limit=None, before=first_new):
+                if not self.is_old_price(message, self.bot.user.id, job):
+                    continue
+                try:
+                    await message.delete()
+                except discord.NotFound:
+                    pass
+                except discord.Forbidden:
+                    log.warning('이전 시세 삭제 권한 없음: channel=%s job=%s', channel.id, job)
+                    return
+                except discord.HTTPException:
+                    log.warning('이전 시세 삭제 실패: channel=%s message=%s', channel.id, message.id)
+        except discord.HTTPException:
+            log.warning('이전 시세 기록 조회 실패: channel=%s job=%s', channel.id, job)
+
     async def emit(self, row, key, text, data=None):
         with self.connect() as db:
             exists = db.execute('SELECT 1 FROM market_events WHERE guild_id=? AND job=? AND event_key=?',(row['guild_id'],row['job'],key)).fetchone()
@@ -279,12 +315,24 @@ class Market:
         channel = self.bot.get_channel(row['channel_id'])
         if channel is None:
             return
-        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
-        if data:
-            for embed in render(data,row['job'],row['threshold']):
-                await channel.send(embed=embed,allowed_mentions=discord.AllowedMentions.none())
+        # 렌더링부터 성공해야 전송합니다. 여러 페이지 중 하나라도 실패하면 이전 시세는 유지합니다.
+        embeds = render(data, row['job'], row['threshold']) if data else []
+        sent = []
+        try:
+            sent.append(await channel.send(text, allowed_mentions=discord.AllowedMentions.none()))
+            for embed in embeds:
+                sent.append(await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none()))
+        except discord.HTTPException:
+            for message in sent:
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+            raise
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO market_events VALUES(?,?,?)',(row['guild_id'],row['job'],key))
+        if data:
+            await self.remove_old_prices(channel, row['job'], sent[0])
 
     @tasks.loop(seconds=60)
     async def poll(self):

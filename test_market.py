@@ -163,5 +163,96 @@ class MarketTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(e.description)<4096 for e in embeds))
         self.assertEqual(fingerprint(data['items']),fingerprint(data['items'][::-1]))
 
+
+    async def test_latest_prices_cleanup_for_every_job_and_scope(self):
+        from market import JOBS
+        for job in JOBS:
+            with self.subTest(job=job):
+                other = next(x for x in JOBS if x != job)
+                def message(ident, title=None, **extra):
+                    attrs = dict(id=ident, author=SimpleNamespace(id=99), webhook_id=None,
+                                 pinned=False, interaction_metadata=None, content='',
+                                 embeds=[discord.Embed(title=title)] if title else [], delete=AsyncMock())
+                    attrs.update(extra)
+                    return SimpleNamespace(**attrs)
+                stale = message(1, f'📈 {job} 변동상점')
+                page = message(2, f'📈 {job} 변동상점 (2/3)')
+                header = message(3, content=f'📈 {job} 변동상점 시세가 갱신되었습니다!')
+                reminder = message(10, content=f'🔔 {job} 변동상점 갱신까지 약 10분 남았습니다!')
+                protected = [
+                    message(4, f'📈 {other} 변동상점'),
+                    message(5, f'📈 {job} 변동상점', author=SimpleNamespace(id=100)),
+                    message(6, f'📈 {job} 변동상점', pinned=True),
+                    message(7, f'📈 {job} 변동상점', interaction_metadata=object()),
+                    message(8, content='일반 메시지'),
+                    message(9, f'📈 {job} 변동상점', webhook_id=10),
+                ]
+                first = message(100)
+                async def history(**kwargs):
+                    self.assertIs(kwargs['before'], first)
+                    for item in [stale, page, header, reminder, *protected]:
+                        yield item
+                channel=SimpleNamespace(id=123, history=history)
+                self.market.bot=SimpleNamespace(user=SimpleNamespace(id=99))
+                await self.market.remove_old_prices(channel, job, first)
+                for item in [stale, page, header, reminder]:
+                    item.delete.assert_awaited_once()
+                for item in protected:
+                    item.delete.assert_not_awaited()
+
+    async def test_partial_send_failure_keeps_previous_prices_and_can_retry(self):
+        from unittest.mock import patch
+        response=SimpleNamespace(status=500, reason='error')
+        sent=SimpleNamespace(delete=AsyncMock())
+        channel=SimpleNamespace(id=123,send=AsyncMock(side_effect=[sent,discord.HTTPException(response,'failed')]))
+        self.market.bot=SimpleNamespace(get_channel=lambda _:channel)
+        self.market.remove_old_prices=AsyncMock()
+        row=dict(guild_id=1,job='농부',channel_id=123,threshold=None)
+        with patch('market.render', return_value=[discord.Embed(title='page')]):
+            with self.assertRaises(discord.HTTPException):
+                await self.market.emit(row,'update:failed','header',fixture())
+        sent.delete.assert_awaited_once()
+        self.market.remove_old_prices.assert_not_awaited()
+        with c.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM market_events').fetchone()[0],0)
+
+    async def test_cleanup_runs_only_after_all_pages_and_remains_deduplicated(self):
+        from unittest.mock import patch
+        sent=[SimpleNamespace(id=i,delete=AsyncMock()) for i in (100,101,102)]
+        channel=SimpleNamespace(id=123,send=AsyncMock(side_effect=sent))
+        self.market.bot=SimpleNamespace(get_channel=lambda _:channel)
+        async def cleanup(ch,job,first):
+            self.assertEqual(channel.send.await_count,3)
+            self.assertIs(first,sent[0])
+        self.market.remove_old_prices=AsyncMock(side_effect=cleanup)
+        row=dict(guild_id=1,job='농부',channel_id=123,threshold=None)
+        with patch('market.render', return_value=[discord.Embed(),discord.Embed()]):
+            await self.market.emit(row,'update:ok','header',fixture())
+            await self.market.emit(row,'update:ok','header',fixture())
+        self.assertEqual(channel.send.await_count,3)
+        self.market.remove_old_prices.assert_awaited_once()
+
+    async def test_history_permission_failure_preserves_new_post_and_event(self):
+        response=SimpleNamespace(status=403,reason='Forbidden')
+        async def history(**kwargs):
+            raise discord.Forbidden(response,'no history')
+            yield
+        sent=SimpleNamespace(id=100,delete=AsyncMock())
+        channel=SimpleNamespace(id=123,send=AsyncMock(return_value=sent),history=history)
+        self.market.bot=SimpleNamespace(user=SimpleNamespace(id=99),get_channel=lambda _:channel)
+        row=dict(guild_id=1,job='농부',channel_id=123,threshold=None)
+        await self.market.emit(row,'update:history','header',fixture())
+        sent.delete.assert_not_awaited()
+        with c.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM market_events').fetchone()[0],1)
+
+    async def test_reminder_does_not_remove_prices(self):
+        channel=SimpleNamespace(send=AsyncMock())
+        self.market.bot=SimpleNamespace(get_channel=lambda _:channel)
+        self.market.remove_old_prices=AsyncMock()
+        row=dict(guild_id=1,job='농부',channel_id=123,threshold=None)
+        await self.market.emit(row,'pre:future','reminder')
+        self.market.remove_old_prices.assert_not_awaited()
+
 if __name__=='__main__':
     unittest.main()
